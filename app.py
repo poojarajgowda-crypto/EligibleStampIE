@@ -4,6 +4,7 @@ import pyotp
 import qrcode
 import io
 import base64
+import hashlib
 from datetime import datetime, timedelta
 from flask import Flask, render_template_string, request, redirect, url_for, session
 from flask_sqlalchemy import SQLAlchemy
@@ -32,6 +33,7 @@ login_manager = LoginManager()
 login_manager.init_app(app)
 login_manager.login_view = 'login'
 
+# --- MODELS ---
 class User(UserMixin, db.Model):
     id = db.Column(db.Integer, primary_key=True)
     email = db.Column(db.String(150), unique=True, nullable=False)
@@ -41,12 +43,31 @@ class User(UserMixin, db.Model):
     is_verified = db.Column(db.Boolean, default=False) 
     share_token = db.Column(db.String(100), unique=True, nullable=True)
     token_expiry = db.Column(db.DateTime, nullable=True)
-    mfa_secret = db.Column(db.String(32), nullable=True) # NEW: For MFA
+    mfa_secret = db.Column(db.String(32), nullable=True)
+
+class AuditLog(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    actor_email = db.Column(db.String(150), nullable=False)
+    action = db.Column(db.String(200), nullable=False)
+    timestamp = db.Column(db.DateTime, default=datetime.utcnow)
+    previous_hash = db.Column(db.String(64), nullable=False)
+    current_hash = db.Column(db.String(64), nullable=False)
+
+def add_audit_log(actor_email, action):
+    last_log = AuditLog.query.order_by(AuditLog.id.desc()).first()
+    previous_hash = last_log.current_hash if last_log else "GENESIS"
+    timestamp = datetime.utcnow()
+    data_to_hash = f"{actor_email}{action}{timestamp}{previous_hash}"
+    current_hash = hashlib.sha256(data_to_hash.encode()).hexdigest()
+    new_log = AuditLog(actor_email=actor_email, action=action, timestamp=timestamp, previous_hash=previous_hash, current_hash=current_hash)
+    db.session.add(new_log)
+    db.session.commit()
 
 @login_manager.user_loader
 def load_user(user_id):
     return db.session.get(User, int(user_id))
 
+# --- ROUTES ---
 @app.route("/")
 def home():
     if current_user.is_authenticated:
@@ -61,7 +82,6 @@ def home():
         return f"<h1>Dashboard</h1><p>Welcome {current_user.email}!</p><a href='/logout'>Logout</a>"
     return "<h1>Welcome to EligibleStampIE</h1><a href='/register'>Register</a> | <a href='/login'>Login</a>"
 
-# --- STUDENT ROUTE ---
 @app.route("/student", methods=['GET', 'POST'])
 @login_required
 def student_dashboard():
@@ -84,6 +104,8 @@ def student_dashboard():
             current_user.irp_filename = unique_filename
             current_user.is_verified = False 
             db.session.commit()
+            
+            add_audit_log(current_user.email, f"Uploaded IRP Document: {unique_filename}")
             return f"File uploaded securely! <a href='/student'>Go back</a>"
 
     if current_user.is_verified:
@@ -97,7 +119,7 @@ def student_dashboard():
     if current_user.is_verified:
         if not current_user.share_token:
             current_user.share_token = secrets.token_urlsafe(32)
-            current_user.token_expiry = datetime.utcnow() + timedelta(days=31)
+            current_user.token_expiry = datetime.utcnow() + timedelta(days=31) # Changed to 31 days as per your edit
             db.session.commit()
         
         if current_user.token_expiry and current_user.token_expiry > datetime.utcnow():
@@ -128,7 +150,6 @@ def student_dashboard():
         <br><a href="/logout">Logout</a>
     '''
 
-# --- VERIFIER ROUTE ---
 @app.route("/verifier", methods=['GET', 'POST'])
 @login_required
 def verifier_dashboard():
@@ -146,6 +167,8 @@ def verifier_dashboard():
             student.is_verified = True
             student.irp_filename = None 
             db.session.commit()
+            
+            add_audit_log(current_user.email, f"Verified and approved student: {student.email}")
             return f"Student {student.email} approved. Document securely deleted. <a href='/verifier'>Go back</a>"
 
     pending_students = User.query.filter_by(role='student', is_verified=False).all()
@@ -167,72 +190,22 @@ def verifier_dashboard():
     html += "<br><a href='/logout'>Logout</a>"
     return html
 
-# --- EMPLOYER ROUTE ---
 @app.route("/employer")
 @login_required
 def employer_dashboard():
     if current_user.role != 'employer':
         return "Access Denied.", 403
-   
-    # MFA Setup Link
+    
     mfa_status = "<p style='color:green;'>✅ MFA is enabled</p>" if current_user.mfa_secret else "<p style='color:red;'><a href='/setup_mfa'>Setup MFA (Required for Security)</a></p>"
-        
+    
     return f'''
-            <h2>Employer Dashboard</h2>
-            <p>Welcome, {current_user.email}.</p>
-            {mfa_status}
-            <p>Please enter the share link provided by the student to verify their eligibility.</p>
-            <br><a href="/logout">Logout</a>
-        '''
-
-# --- ADMIN ROUTE ---
-@app.route("/admin")
-@login_required
-def admin_dashboard():
-    if current_user.role != 'admin':
-        return "Access Denied. Only Admins can see this.", 403
-    
-    # Get all users from the database
-    all_users = User.query.all()
-    
-    html = "<h2>Admin Dashboard</h2>"
-    html += "<p>Welcome, System Administrator.</p>"
-    html += "<table border='1' style='border-collapse: collapse; width: 100%;'>"
-    html += "<tr><th>ID</th><th>Email</th><th>Role</th><th>Verified Status</th></tr>"
-    
-    for u in all_users:
-        status = "✅ Verified" if u.is_verified else "❌ Not Verified"
-        if u.role != 'student':
-            status = "N/A"
-        html += f"<tr><td>{u.id}</td><td>{u.email}</td><td>{u.role.capitalize()}</td><td>{status}</td></tr>"
-        
-    html += "</table><br>"
-    html += "<a href='/logout'>Logout</a>"
-
-    return html
-
-# --- PUBLIC VERIFICATION ROUTE (The Share Link) ---
-@app.route("/verify/<token>")
-def verify_student(token):
-    student = User.query.filter_by(share_token=token).first()
-    
-    if not student:
-        return "<h2>❌ Invalid or Expired Link</h2><p>This share link does not exist or has been revoked.</p>"
-    
-    if student.token_expiry < datetime.utcnow():
-        return "<h2>❌ Link Expired</h2><p>This share link was only valid for 24 hours.</p>"
-
-    return f'''
-        <div style="text-align:center; margin-top:50px; font-family:Arial;">
-            <h1 style="color:green;">✅ Verified Student</h1>
-            <h2>{student.email}</h2>
-            <p style="font-size:20px;"><b>Status:</b> Stamp 2 (Verified by College)</p>
-            <p style="font-size:20px;"><b>Work Allowance:</b> 20 hours/week (Term Time)</p>
-            <p style="color:gray;"><small>This link expires at: {student.token_expiry.strftime('%Y-%m-%d %H:%M')}</small></p>
-        </div>
+        <h2>Employer Dashboard</h2>
+        <p>Welcome, {current_user.email}.</p>
+        {mfa_status}
+        <p>Please enter the share link provided by the student to verify their eligibility.</p>
+        <br><a href="/logout">Logout</a>
     '''
 
-# --- MFA SETUP ROUTE ---
 @app.route("/setup_mfa")
 @login_required
 def setup_mfa():
@@ -243,7 +216,6 @@ def setup_mfa():
         current_user.mfa_secret = pyotp.random_base32()
         db.session.commit()
     
-    # Generate QR Code
     totp_uri = pyotp.totp.TOTP(current_user.mfa_secret).provisioning_uri(name=current_user.email, issuer_name="EligibleStampIE")
     img = qrcode.make(totp_uri)
     buf = io.BytesIO()
@@ -251,20 +223,15 @@ def setup_mfa():
     image_base64 = base64.b64encode(buf.getvalue()).decode('utf-8')
     
     return f'''
-        <div style="text-align:center; margin-top:50px; font-family:Arial;">
-            <h2>Setup Multi-Factor Authentication</h2>
-            <p>1. Scan this QR code with Google Authenticator or Microsoft Authenticator:</p>
+        <div style="text-align:center; margin-top:50px;">
+            <h2>Setup MFA</h2>
+            <p>Scan this QR code with Google Authenticator:</p>
             <img src="data:image/png;base64,{image_base64}" style="border:1px solid black;">
-            
-            <p style="margin-top: 30px;">2. Or enter this setup key manually:</p>
-            <h3 style="color:blue;">{current_user.mfa_secret}</h3>
-            
-            <br><br>
-            <p><a href="/employer">Go back to Dashboard</a></p>
+            <p>Or enter this key manually: <b>{current_user.mfa_secret}</b></p>
+            <p><a href="/employer">Go to Dashboard</a></p>
         </div>
     '''
 
-# --- MFA VERIFY ROUTE ---
 @app.route("/verify_2fa", methods=['GET', 'POST'])
 def verify_2fa():
     user_id = session.get('pre_2fa_user_id')
@@ -292,7 +259,62 @@ def verify_2fa():
         </form>
     '''
 
-# --- AUTH ROUTES ---
+@app.route("/admin")
+@login_required
+def admin_dashboard():
+    if current_user.role != 'admin':
+        return "Access Denied. Only Admins can see this.", 403
+    
+    all_users = User.query.all()
+    
+    html = "<h2>Admin Dashboard</h2>"
+    html += "<p>Welcome, System Administrator.</p>"
+    
+    # Users Table
+    html += "<h3>Registered Users</h3>"
+    html += "<table border='1' style='border-collapse: collapse; width: 100%; text-align: left; font-size: 14px;'>"
+    html += "<tr style='background-color:#eee;'><th>ID</th><th>Email</th><th>Role</th><th>Verified Status</th></tr>"
+    
+    for u in all_users:
+        status = "✅ Verified" if u.is_verified else "❌ Not Verified"
+        if u.role != 'student':
+            status = "N/A"
+        html += f"<tr><td>{u.id}</td><td>{u.email}</td><td>{u.role.capitalize()}</td><td>{status}</td></tr>"
+    html += "</table><br>"
+    
+    # Audit Log Table
+    html += "<h3>Tamper-Evident Audit Log</h3>"
+    html += "<table border='1' style='border-collapse: collapse; width: 100%; text-align: left; font-size: 12px;'>"
+    html += "<tr style='background-color:#eee;'><th>ID</th><th>Actor</th><th>Action</th><th>Time</th><th>Hash Chain</th></tr>"
+    
+    logs = AuditLog.query.order_by(AuditLog.id.desc()).all()
+    for log in logs:
+        html += f"<tr><td>{log.id}</td><td>{log.actor_email}</td><td>{log.action}</td><td>{log.timestamp.strftime('%Y-%m-%d %H:%M:%S')}</td><td style='color:green;'>{log.current_hash[:15]}...</td></tr>"
+    html += "</table>"
+    
+    html += "<br><a href='/logout'>Logout</a>"
+    return html
+
+@app.route("/verify/<token>")
+def verify_student(token):
+    student = User.query.filter_by(share_token=token).first()
+    
+    if not student:
+        return "<h2>❌ Invalid or Expired Link</h2><p>This share link does not exist or has been revoked.</p>"
+    
+    if student.token_expiry < datetime.utcnow():
+        return "<h2>❌ Link Expired</h2><p>This share link has expired.</p>"
+
+    return f'''
+        <div style="text-align:center; margin-top:50px; font-family:Arial;">
+            <h1 style="color:green;">✅ Verified Student</h1>
+            <h2>{student.email}</h2>
+            <p style="font-size:20px;"><b>Status:</b> Stamp 2 (Verified by College)</p>
+            <p style="font-size:20px;"><b>Work Allowance:</b> 20 hours/week (Term Time)</p>
+            <p style="color:gray;"><small>This link expires at: {student.token_expiry.strftime('%Y-%m-%d %H:%M')}</small></p>
+        </div>
+    '''
+
 @app.route("/register", methods=['GET', 'POST'])
 def register():
     if request.method == 'POST':
@@ -311,17 +333,9 @@ def register():
         <form method="POST">
             Email: <input type="email" name="email" required><br><br>
             Password: <input type="password" name="password" required><br><br>
-            Role:
-<select name="role">
-    <option value="student">Student</option>
-    <option value="verifier">Verifier (College)</option>
-    <option value="employer">Employer</option>
-    <option value="admin">Admin</option>
-</select>
-<br><br>
-<button type="submit">Register</button>
-</form>
-
+            Role: <select name="role"><option value="student">Student</option><option value="verifier">Verifier (College)</option><option value="employer">Employer</option><option value="admin">Admin</option></select><br><br>
+            <button type="submit">Register</button>
+        </form>
     '''
 
 @app.route("/login", methods=['GET', 'POST'])
@@ -332,7 +346,6 @@ def login():
         user = User.query.filter_by(email=email).first()
         
         if user and check_password_hash(user.password_hash, password):
-            # --- MFA CHECK ---
             if user.role == 'employer' and user.mfa_secret:
                 session['pre_2fa_user_id'] = user.id
                 return redirect(url_for('verify_2fa'))
