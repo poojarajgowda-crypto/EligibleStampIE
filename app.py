@@ -57,6 +57,7 @@ class User(UserMixin, db.Model):
     share_token = db.Column(db.String(100), unique=True, nullable=True)
     token_expiry = db.Column(db.DateTime, nullable=True)
     mfa_secret = db.Column(db.String(32), nullable=True)
+    link_employer_email = db.Column(db.String(150), nullable=True) # NEW: Links token to specific employer
 
 class AuditLog(db.Model):
     id = db.Column(db.Integer, primary_key=True)
@@ -161,18 +162,28 @@ def student_dashboard():
     
     share_link_html = ""
     if current_user.is_verified:
-        if not current_user.share_token:
-            current_user.share_token = secrets.token_urlsafe(32)
-            current_user.token_expiry = datetime.utcnow() + timedelta(days=31) 
-            db.session.commit()
-            
-        if current_user.token_expiry and current_user.token_expiry > datetime.utcnow():
-            share_link_html = f'<div style="border:1px solid green; padding:10px; margin-top:20px; background:#e8f5e9;"><h3>Share with Employer</h3><p>Send this secure link to your employer:</p><code>http://127.0.0.1:5000/verify/{current_user.share_token}</code><p><small>Expires on: {current_user.token_expiry.strftime("%Y-%m-%d %H:%M")}</small></p></div>'
+        if current_user.share_token and current_user.token_expiry and current_user.token_expiry > datetime.utcnow():
+            share_link_html = f'''
+            <div style="border:1px solid green; padding:10px; margin-top:20px; background:#e8f5e9;">
+                <h3>Share with Employer</h3>
+                <p><b>Bound to:</b> {current_user.link_employer_email}</p>
+                <p>Send this secure link to them:</p>
+                <code>http://127.0.0.1:5000/verify/{current_user.share_token}</code>
+                <p><small>Expires on: {current_user.token_expiry.strftime("%Y-%m-%d %H:%M")}</small></p>
+            </div>
+            '''
         else:
-             share_link_html = "<p style='color:red;'>Share link expired. Please refresh.</p>"
-             current_user.share_token = None
-             current_user.token_expiry = None
-             db.session.commit()
+            share_link_html = '''
+            <div style="border:1px solid blue; padding:10px; margin-top:20px; background:#e3f2fd;">
+                <h3>Generate Share Link</h3>
+                <p>Who are you sharing this with? Enter the employer's email:</p>
+                <form method="POST" action="/generate_link">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <input type="email" name="employer_email" required placeholder="boss@company.com">
+                    <button type="submit">Generate Link</button>
+                </form>
+            </div>
+            '''
 
     return render_template_string('''
         <h2>Student Dashboard</h2>
@@ -192,12 +203,32 @@ def student_dashboard():
         <br><br><a href="/logout">Logout</a>
     ''', status=status, share_link_html=share_link_html, mfa_status=mfa_status)
 
+@app.route("/generate_link", methods=['POST'])
+@login_required
+@csrf.exempt
+def generate_link():
+    if current_user.role != 'student': return "Access Denied", 403
+    
+    employer_email = request.form.get('employer_email')
+    employer = User.query.filter_by(email=employer_email, role='employer').first()
+    if not employer:
+        return "Error: No employer account exists with that email. <a href='/student'>Go back</a>"
+    
+    current_user.share_token = secrets.token_urlsafe(32)
+    current_user.token_expiry = datetime.utcnow() + timedelta(days=31)
+    current_user.link_employer_email = employer_email 
+    db.session.commit()
+    
+    add_audit_log(current_user.email, f"Generated link for employer: {employer_email}")
+    return redirect(url_for('student_dashboard'))
+
 @app.route("/revoke_link")
 @login_required
 def revoke_link():
     if current_user.role != 'student': return "Access Denied", 403
     current_user.share_token = None
     current_user.token_expiry = None
+    current_user.link_employer_email = None
     db.session.commit()
     add_audit_log(current_user.email, "Revoked link")
     return redirect(url_for('student_dashboard'))
@@ -247,7 +278,26 @@ def verifier_dashboard():
 def employer_dashboard():
     if current_user.role != 'employer': return "Access Denied.", 403
     mfa_status = "<p style='color:green;'>✅ MFA enabled</p>" if current_user.mfa_secret else "<p style='color:red;'><a href='/setup_mfa'>Setup MFA</a></p>"
-    return f'<h2>Employer Dashboard</h2><p>Welcome, {current_user.email}.</p>{mfa_status}<p>Please enter the share link provided by the student.</p><br><a href="/logout">Logout</a>'
+    
+    return f'''
+        <h2>Employer Dashboard</h2>
+        <p>Welcome, {current_user.email}.</p>
+        {mfa_status}
+        <p>Please paste the share link provided by the student:</p>
+        <form method="GET" action="/verify/redirect">
+            <input type="text" name="link" placeholder="http://127.0.0.1:5000/verify/..." style="width: 300px;" required>
+            <button type="submit">View Eligibility</button>
+        </form>
+        <br><a href="/logout">Logout</a>
+    '''
+
+@app.route("/verify/redirect")
+@login_required
+def redirect_to_token():
+    full_link = request.args.get('link', '')
+    # Get just the token part of the URL
+    token = full_link.split('/')[-1]
+    return redirect(url_for('verify_student', token=token))
 
 @app.route("/setup_mfa")
 @login_required
@@ -301,9 +351,15 @@ def admin_dashboard():
 @app.route("/verify/<token>")
 def verify_student(token):
     student = User.query.filter_by(share_token=token).first()
+    
     if not student or student.token_expiry < datetime.utcnow():
         return "<h2>❌ Invalid or Expired Link</h2>"
-    add_audit_log("PUBLIC_ACCESS", f"Viewed link for: {student.email}")
+    
+    # Security Check: Only the specific employer the link was shared with can view it
+    if not current_user.is_authenticated or current_user.email != student.link_employer_email:
+        return "<h2>❌ Access Denied</h2><p>This link was shared with a different employer. Please log in with the correct account.</p>"
+
+    add_audit_log(current_user.email, f"Viewed link for student: {student.email}")
     return f'<div style="text-align:center; margin-top:50px; font-family:Arial;"><h1 style="color:green;">✅ Verified Student</h1><h2>{student.email}</h2><p><b>Status:</b> Stamp 2</p><p><b>Work Allowance:</b> {get_work_hours()}</p></div>'
 
 @app.route("/register", methods=['GET', 'POST'])
