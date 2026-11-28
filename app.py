@@ -11,9 +11,14 @@ from flask_sqlalchemy import SQLAlchemy
 from flask_login import LoginManager, UserMixin, login_user, login_required, logout_user, current_user
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
+from dotenv import load_dotenv
+
+# Load environment variables from .env file
+load_dotenv()
 
 app = Flask(__name__)
-app.config['SECRET_KEY'] = 'super-secret-dev-key-change-later' 
+# SECURITY FIX: Load from .env, not hardcoded
+app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY', 'fallback-dev-key') 
 app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///eligiblestamp.db'
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 
@@ -63,6 +68,14 @@ def add_audit_log(actor_email, action):
     db.session.add(new_log)
     db.session.commit()
 
+# SECURITY FIX: Smart Date Rule
+def get_work_hours():
+    now = datetime.utcnow()
+    # Simplified Irish holiday windows (June 1 - Sep 30 and Dec 15 - Jan 15)
+    if (now.month >= 6 and now.month <= 9) or (now.month == 12 and now.day >= 15) or (now.month == 1 and now.day <= 15):
+        return "40 hours/week (Holiday Period)"
+    return "20 hours/week (Term Time)"
+
 @login_manager.user_loader
 def load_user(user_id):
     return db.session.get(User, int(user_id))
@@ -79,7 +92,6 @@ def home():
             return redirect(url_for('employer_dashboard'))
         elif current_user.role == 'admin':
             return redirect(url_for('admin_dashboard'))
-        return f"<h1>Dashboard</h1><p>Welcome {current_user.email}!</p><a href='/logout'>Logout</a>"
     return "<h1>Welcome to EligibleStampIE</h1><a href='/register'>Register</a> | <a href='/login'>Login</a>"
 
 @app.route("/student", methods=['GET', 'POST'])
@@ -119,7 +131,8 @@ def student_dashboard():
     if current_user.is_verified:
         if not current_user.share_token:
             current_user.share_token = secrets.token_urlsafe(32)
-            current_user.token_expiry = datetime.utcnow() + timedelta(days=31) # Changed to 31 days as per your edit
+            # SECURITY FIX: Changed to 7 days
+            current_user.token_expiry = datetime.utcnow() + timedelta(days=7) 
             db.session.commit()
         
         if current_user.token_expiry and current_user.token_expiry > datetime.utcnow():
@@ -147,9 +160,36 @@ def student_dashboard():
             <button type="submit">Upload</button>
         </form><br>
         {share_link_html}
-        <br><a href="/logout">Logout</a>
+        <br><hr>
+        <a href="/revoke_link" style="color:red;">Revoke Share Link</a> | 
+        <a href="/delete_account" style="color:red;" onclick="return confirm('Are you sure? This cannot be undone.');">Delete My Account</a>
+        <br><br>
+        <a href="/logout">Logout</a>
     '''
 
+# --- NEW CRUD ROUTES ---
+@app.route("/revoke_link")
+@login_required
+def revoke_link():
+    if current_user.role != 'student':
+        return "Access Denied", 403
+    
+    current_user.share_token = None
+    current_user.token_expiry = None
+    db.session.commit()
+    add_audit_log(current_user.email, "Revoked the employer share link")
+    return redirect(url_for('student_dashboard'))
+
+@app.route("/delete_account")
+@login_required
+def delete_account():
+    user_email = current_user.email
+    db.session.delete(current_user)
+    db.session.commit()
+    logout_user()
+    return f"Account {user_email} has been permanently deleted. <a href='/register'>Register again</a>"
+
+# --- REST OF THE ROUTES ---
 @app.route("/verifier", methods=['GET', 'POST'])
 @login_required
 def verifier_dashboard():
@@ -310,7 +350,7 @@ def verify_student(token):
             <h1 style="color:green;">✅ Verified Student</h1>
             <h2>{student.email}</h2>
             <p style="font-size:20px;"><b>Status:</b> Stamp 2 (Verified by College)</p>
-            <p style="font-size:20px;"><b>Work Allowance:</b> 20 hours/week (Term Time)</p>
+            <p style="font-size:20px;"><b>Work Allowance:</b> {get_work_hours()}</p>
             <p style="color:gray;"><small>This link expires at: {student.token_expiry.strftime('%Y-%m-%d %H:%M')}</small></p>
         </div>
     '''
@@ -374,4 +414,5 @@ with app.app_context():
     db.create_all()
 
 if __name__ == "__main__":
-    app.run(debug=True, use_reloader=False)
+    # SECURITY FIX: Debug set to False
+    app.run(debug=False)
