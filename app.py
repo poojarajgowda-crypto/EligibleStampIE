@@ -11,34 +11,42 @@ from flask_sqlalchemy import SQLAlchemy
 from flask_login import LoginManager, UserMixin, login_user, login_required, logout_user, current_user
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
+from flask_wtf import CSRFProtect
+from flask_limiter import Limiter
+from flask_limiter.util import get_remote_address
 from dotenv import load_dotenv
 
-# Load environment variables from .env file
+# Load secret key from .env file
 load_dotenv()
 
 app = Flask(__name__)
-# SECURITY FIX: Load from .env, not hardcoded
 app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY', 'fallback-dev-key') 
 app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///eligiblestamp.db'
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 
+# Set up cookies so they are secure
+app.config['SESSION_COOKIE_HTTPONLY'] = True
+app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(minutes=30) 
+
 UPLOAD_FOLDER = os.path.join(os.getcwd(), 'uploads')
 app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
-app.config['MAX_CONTENT_LENGTH'] = 5 * 1024 * 1024 
+app.config['MAX_CONTENT_LENGTH'] = 5 * 1024 * 1024 # Max 5MB
 ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'pdf'}
 
 if not os.path.exists(UPLOAD_FOLDER):
     os.makedirs(UPLOAD_FOLDER)
 
-def allowed_file(filename):
-    return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
+# CSRF token for forms and rate limiter to stop brute force
+csrf = CSRFProtect(app)
+limiter = Limiter(get_remote_address, app=app, default_limits=["200 per day", "50 per hour"])
 
 db = SQLAlchemy(app)
 login_manager = LoginManager()
 login_manager.init_app(app)
 login_manager.login_view = 'login'
 
-# --- MODELS ---
+# Database tables
 class User(UserMixin, db.Model):
     id = db.Column(db.Integer, primary_key=True)
     email = db.Column(db.String(150), unique=True, nullable=False)
@@ -58,56 +66,82 @@ class AuditLog(db.Model):
     previous_hash = db.Column(db.String(64), nullable=False)
     current_hash = db.Column(db.String(64), nullable=False)
 
+# Function to add a log and link it to the previous one
 def add_audit_log(actor_email, action):
     last_log = AuditLog.query.order_by(AuditLog.id.desc()).first()
     previous_hash = last_log.current_hash if last_log else "GENESIS"
     timestamp = datetime.utcnow()
     data_to_hash = f"{actor_email}{action}{timestamp}{previous_hash}"
     current_hash = hashlib.sha256(data_to_hash.encode()).hexdigest()
+    
     new_log = AuditLog(actor_email=actor_email, action=action, timestamp=timestamp, previous_hash=previous_hash, current_hash=current_hash)
     db.session.add(new_log)
     db.session.commit()
 
-# SECURITY FIX: Smart Date Rule
+# Calculate the hours based on the current month
 def get_work_hours():
     now = datetime.utcnow()
-    # Simplified Irish holiday windows (June 1 - Sep 30 and Dec 15 - Jan 15)
-    if (now.month >= 6 and now.month <= 9) or (now.month == 12 and now.day >= 15) or (now.month == 1 and now.day <= 15):
+    # Check if it's summer or Christmas holidays
+    if (now.month >= 6 and now.month <= 9) or \
+       (now.month == 12 and now.day >= 15) or \
+       (now.month == 1 and now.day <= 15):
         return "40 hours/week (Holiday Period)"
     return "20 hours/week (Term Time)"
+
+# Check the file header to make sure it is a real image or PDF
+def is_allowed_file_magic(file):
+    if not file or file.filename == '':
+        return False
+    filename = secure_filename(file.filename)
+    if '.' not in filename:
+        return False
+    ext = filename.rsplit('.', 1)[1].lower()
+    if ext not in ALLOWED_EXTENSIONS:
+        return False
+    
+    header = file.read(4)
+    file.seek(0) 
+    if ext == 'pdf' and header == b'%PDF': return True
+    if ext in ['jpg', 'jpeg'] and header[:2] == b'\xff\xd8': return True
+    if ext == 'png' and header[:4] == b'\x89PNG': return True
+    return False
 
 @login_manager.user_loader
 def load_user(user_id):
     return db.session.get(User, int(user_id))
 
-# --- ROUTES ---
+# Error pages
+@app.errorhandler(404)
+def not_found_error(error):
+    return render_template_string('<div style="text-align:center; margin-top:50px;"><h1>404</h1><h2>Page Not Found</h2><a href="/">Return to Home</a></div>'), 404
+
+@app.errorhandler(500)
+def internal_error(error):
+    db.session.rollback()
+    return render_template_string('<div style="text-align:center; margin-top:50px;"><h1>500</h1><h2>Internal Server Error</h2><a href="/">Return to Home</a></div>'), 500
+
+@app.errorhandler(429)
+def ratelimit_handler(e):
+    return render_template_string('<div style="text-align:center; margin-top:50px;"><h2 style="color:red;">Too Many Requests</h2><p>Rate limit exceeded. Try again later.</p><a href="/login">Back to Login</a></div>'), 429
+
+# Routes
 @app.route("/")
 def home():
     if current_user.is_authenticated:
-        if current_user.role == 'student':
-            return redirect(url_for('student_dashboard'))
-        elif current_user.role == 'verifier':
-            return redirect(url_for('verifier_dashboard'))
-        elif current_user.role == 'employer':
-            return redirect(url_for('employer_dashboard'))
-        elif current_user.role == 'admin':
-            return redirect(url_for('admin_dashboard'))
+        if current_user.role == 'student': return redirect(url_for('student_dashboard'))
+        elif current_user.role == 'verifier': return redirect(url_for('verifier_dashboard'))
+        elif current_user.role == 'employer': return redirect(url_for('employer_dashboard'))
+        elif current_user.role == 'admin': return redirect(url_for('admin_dashboard'))
     return "<h1>Welcome to EligibleStampIE</h1><a href='/register'>Register</a> | <a href='/login'>Login</a>"
 
 @app.route("/student", methods=['GET', 'POST'])
 @login_required
 def student_dashboard():
-    if current_user.role != 'student':
-        return "Access Denied.", 403
-
+    if current_user.role != 'student': return "Access Denied.", 403
+    
     if request.method == 'POST':
-        if 'irp_file' not in request.files:
-            return "No file part"
-        file = request.files['irp_file']
-        if file.filename == '':
-            return "No selected file"
-        
-        if file and allowed_file(file.filename):
+        file = request.files.get('irp_file')
+        if is_allowed_file_magic(file):
             filename = secure_filename(file.filename)
             unique_filename = f"user_{current_user.id}_{filename}"
             filepath = os.path.join(app.config['UPLOAD_FOLDER'], unique_filename)
@@ -119,241 +153,158 @@ def student_dashboard():
             
             add_audit_log(current_user.email, f"Uploaded IRP Document: {unique_filename}")
             return f"File uploaded securely! <a href='/student'>Go back</a>"
+        else:
+            return "Invalid file type. Only real PDFs and Images allowed."
 
-    if current_user.is_verified:
-        status = "✅ Verified by College"
-    elif current_user.irp_filename:
-        status = "⏳ Pending Verification"
-    else:
-        status = "❌ No document uploaded"
-
+    status = "✅ Verified by College" if current_user.is_verified else ("⏳ Pending Verification" if current_user.irp_filename else "❌ No document uploaded")
+    mfa_status = "<p style='color:green;'>✅ MFA enabled</p>" if current_user.mfa_secret else "<p style='color:red;'><a href='/setup_mfa'>Setup MFA (Required)</a></p>"
+    
     share_link_html = ""
     if current_user.is_verified:
         if not current_user.share_token:
             current_user.share_token = secrets.token_urlsafe(32)
-            # SECURITY FIX: Changed to 7 days
-            current_user.token_expiry = datetime.utcnow() + timedelta(days=7) 
+            current_user.token_expiry = datetime.utcnow() + timedelta(days=31) 
             db.session.commit()
-        
+            
         if current_user.token_expiry and current_user.token_expiry > datetime.utcnow():
-            share_link_html = f'''
-                <div style="border:1px solid green; padding:10px; margin-top:20px; background:#e8f5e9;">
-                    <h3>Share with Employer</h3>
-                    <p>Send this secure link to your employer:</p>
-                    <code>http://127.0.0.1:5000/verify/{current_user.share_token}</code>
-                    <p><small>Expires on: {current_user.token_expiry.strftime('%Y-%m-%d %H:%M')}</small></p>
-                </div>
-            '''
+            share_link_html = f'<div style="border:1px solid green; padding:10px; margin-top:20px; background:#e8f5e9;"><h3>Share with Employer</h3><p>Send this secure link to your employer:</p><code>http://127.0.0.1:5000/verify/{current_user.share_token}</code><p><small>Expires on: {current_user.token_expiry.strftime("%Y-%m-%d %H:%M")}</small></p></div>'
         else:
-             share_link_html = "<p style='color:red;'>Share link expired. Please refresh to generate a new one.</p>"
+             share_link_html = "<p style='color:red;'>Share link expired. Please refresh.</p>"
              current_user.share_token = None
              current_user.token_expiry = None
              db.session.commit()
 
-    return f'''
+    return render_template_string('''
         <h2>Student Dashboard</h2>
-        <p>Welcome, {current_user.email}</p>
-        <p><b>Status:</b> {status}</p><hr>
+        <p>Welcome, {{ current_user.email }}</p>
+        {{ mfa_status|safe }}
+        <p><b>Status:</b> {{ status }}</p><hr>
         <h3>Upload IRP Document</h3>
         <form method="POST" enctype="multipart/form-data">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <input type="file" name="irp_file" required>
             <button type="submit">Upload</button>
         </form><br>
-        {share_link_html}
+        {{ share_link_html|safe }}
         <br><hr>
         <a href="/revoke_link" style="color:red;">Revoke Share Link</a> | 
-        <a href="/delete_account" style="color:red;" onclick="return confirm('Are you sure? This cannot be undone.');">Delete My Account</a>
-        <br><br>
-        <a href="/logout">Logout</a>
-    '''
+        <a href="/delete_account" style="color:red;" onclick="return confirm('Are you sure?');">Delete My Account</a>
+        <br><br><a href="/logout">Logout</a>
+    ''', status=status, share_link_html=share_link_html, mfa_status=mfa_status)
 
-# --- NEW CRUD ROUTES ---
 @app.route("/revoke_link")
 @login_required
 def revoke_link():
-    if current_user.role != 'student':
-        return "Access Denied", 403
-    
+    if current_user.role != 'student': return "Access Denied", 403
     current_user.share_token = None
     current_user.token_expiry = None
     db.session.commit()
-    add_audit_log(current_user.email, "Revoked the employer share link")
+    add_audit_log(current_user.email, "Revoked link")
     return redirect(url_for('student_dashboard'))
 
 @app.route("/delete_account")
 @login_required
 def delete_account():
     user_email = current_user.email
+    # Keep the log entries but change the email to "DELETED_USER" so the log chain doesn't break
+    logs = AuditLog.query.filter_by(actor_email=user_email).all()
+    for log in logs: 
+        log.actor_email = "DELETED_USER"
+    
     db.session.delete(current_user)
     db.session.commit()
     logout_user()
-    return f"Account {user_email} has been permanently deleted. <a href='/register'>Register again</a>"
+    return f"Account deleted. <a href='/register'>Register again</a>"
 
-# --- REST OF THE ROUTES ---
 @app.route("/verifier", methods=['GET', 'POST'])
 @login_required
 def verifier_dashboard():
-    if current_user.role != 'verifier':
-        return "Access Denied. Only verifiers can see this.", 403
-
+    if current_user.role != 'verifier': return "Access Denied.", 403
+    
     if request.method == 'POST':
-        student_id = request.form.get('student_id')
-        student = db.session.get(User, int(student_id))
-        
+        student = db.session.get(User, int(request.form.get('student_id')))
         if student and student.irp_filename:
             filepath = os.path.join(app.config['UPLOAD_FOLDER'], student.irp_filename)
-            if os.path.exists(filepath):
-                os.remove(filepath) 
+            if os.path.exists(filepath): os.remove(filepath) # Delete the file from the server
+            
             student.is_verified = True
             student.irp_filename = None 
             db.session.commit()
+            add_audit_log(current_user.email, f"Verified student: {student.email}")
+            return f"Student {student.email} approved. File deleted. <a href='/verifier'>Go back</a>"
             
-            add_audit_log(current_user.email, f"Verified and approved student: {student.email}")
-            return f"Student {student.email} approved. Document securely deleted. <a href='/verifier'>Go back</a>"
-
-    pending_students = User.query.filter_by(role='student', is_verified=False).all()
-    html = "<h2>Verifier Dashboard</h2>"
-    if not pending_students:
-        html += "<p>No pending verifications.</p>"
-    else:
-        for s in pending_students:
-            if s.irp_filename:
-                html += f'''
-                <div style="border:1px solid black; padding:10px; margin:10px;">
-                    <p>Student: <b>{s.email}</b></p>
-                    <form method="POST">
-                        <input type="hidden" name="student_id" value="{s.id}">
-                        <button type="submit" style="background:green; color:white;">Approve & Delete File</button>
-                    </form>
-                </div>
-                '''
+    pending = User.query.filter_by(role='student', is_verified=False).all()
+    mfa_status = "<p style='color:green;'>✅ MFA enabled</p>" if current_user.mfa_secret else "<p style='color:red;'><a href='/setup_mfa'>Setup MFA (Required)</a></p>"
+    html = "<h2>Verifier Dashboard</h2>" + mfa_status
+    for s in pending:
+        if s.irp_filename:
+            html += f'<div style="border:1px solid black; padding:10px; margin:10px;"><p>Student: <b>{s.email}</b></p><form method="POST"><input type="hidden" name="csrf_token" value="{{{{ csrf_token() }}}}"><input type="hidden" name="student_id" value="{s.id}"><button type="submit" style="background:green; color:white;">Approve & Delete File</button></form></div>'
     html += "<br><a href='/logout'>Logout</a>"
-    return html
+    return render_template_string(html)
 
 @app.route("/employer")
 @login_required
 def employer_dashboard():
-    if current_user.role != 'employer':
-        return "Access Denied.", 403
-    
-    mfa_status = "<p style='color:green;'>✅ MFA is enabled</p>" if current_user.mfa_secret else "<p style='color:red;'><a href='/setup_mfa'>Setup MFA (Required for Security)</a></p>"
-    
-    return f'''
-        <h2>Employer Dashboard</h2>
-        <p>Welcome, {current_user.email}.</p>
-        {mfa_status}
-        <p>Please enter the share link provided by the student to verify their eligibility.</p>
-        <br><a href="/logout">Logout</a>
-    '''
+    if current_user.role != 'employer': return "Access Denied.", 403
+    mfa_status = "<p style='color:green;'>✅ MFA enabled</p>" if current_user.mfa_secret else "<p style='color:red;'><a href='/setup_mfa'>Setup MFA</a></p>"
+    return f'<h2>Employer Dashboard</h2><p>Welcome, {current_user.email}.</p>{mfa_status}<p>Please enter the share link provided by the student.</p><br><a href="/logout">Logout</a>'
 
 @app.route("/setup_mfa")
 @login_required
 def setup_mfa():
-    if current_user.role != 'employer':
-        return "Only employers need MFA.", 403
-    
     if not current_user.mfa_secret:
         current_user.mfa_secret = pyotp.random_base32()
         db.session.commit()
-    
     totp_uri = pyotp.totp.TOTP(current_user.mfa_secret).provisioning_uri(name=current_user.email, issuer_name="EligibleStampIE")
     img = qrcode.make(totp_uri)
-    buf = io.BytesIO()
-    img.save(buf)
+    buf = io.BytesIO(); img.save(buf)
     image_base64 = base64.b64encode(buf.getvalue()).decode('utf-8')
-    
-    return f'''
-        <div style="text-align:center; margin-top:50px;">
-            <h2>Setup MFA</h2>
-            <p>Scan this QR code with Google Authenticator:</p>
-            <img src="data:image/png;base64,{image_base64}" style="border:1px solid black;">
-            <p>Or enter this key manually: <b>{current_user.mfa_secret}</b></p>
-            <p><a href="/employer">Go to Dashboard</a></p>
-        </div>
-    '''
+    return f'<div style="text-align:center; margin-top:50px;"><h2>Setup MFA</h2><p>Scan QR:</p><img src="data:image/png;base64,{image_base64}"><p>Or enter key: <b>{current_user.mfa_secret}</b></p><p><a href="/">Go to Dashboard</a></p></div>'
 
 @app.route("/verify_2fa", methods=['GET', 'POST'])
 def verify_2fa():
     user_id = session.get('pre_2fa_user_id')
-    if not user_id:
-        return redirect(url_for('login'))
-    
+    if not user_id: return redirect(url_for('login'))
     user = db.session.get(User, user_id)
-    
     if request.method == 'POST':
-        code = request.form.get('code')
-        totp = pyotp.TOTP(user.mfa_secret)
-        if totp.verify(code):
+        if pyotp.TOTP(user.mfa_secret).verify(request.form.get('code')):
             login_user(user)
             session.pop('pre_2fa_user_id', None)
+            add_audit_log(user.email, "Logged in via MFA")
             return redirect(url_for('home'))
         else:
+            add_audit_log(user.email, "Failed MFA login")
             return "Invalid code. <a href='/verify_2fa'>Try again</a>"
-            
-    return '''
-        <h2>Enter Authenticator Code</h2>
-        <p>Open Google Authenticator and enter the 6-digit code.</p>
-        <form method="POST">
-            <input type="text" name="code" required><br><br>
-            <button type="submit">Verify</button>
-        </form>
-    '''
+    return render_template_string('<h2>Enter Authenticator Code</h2><form method="POST"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="text" name="code" required><br><br><button type="submit">Verify</button></form>')
 
 @app.route("/admin")
 @login_required
 def admin_dashboard():
-    if current_user.role != 'admin':
-        return "Access Denied. Only Admins can see this.", 403
-    
+    if current_user.role != 'admin': return "Access Denied.", 403
     all_users = User.query.all()
+    mfa_status = "<p style='color:green;'>✅ MFA enabled</p>" if current_user.mfa_secret else "<p style='color:red;'><a href='/setup_mfa'>Setup MFA (Required)</a></p>"
     
-    html = "<h2>Admin Dashboard</h2>"
-    html += "<p>Welcome, System Administrator.</p>"
-    
-    # Users Table
-    html += "<h3>Registered Users</h3>"
-    html += "<table border='1' style='border-collapse: collapse; width: 100%; text-align: left; font-size: 14px;'>"
-    html += "<tr style='background-color:#eee;'><th>ID</th><th>Email</th><th>Role</th><th>Verified Status</th></tr>"
-    
+    html = "<h2>Admin Dashboard</h2><p>Welcome, System Administrator.</p>" + mfa_status + "<h3>Registered Users</h3>"
+    html += "<table border='1' style='border-collapse: collapse; width: 100%; font-size: 14px;'><tr style='background-color:#eee;'><th>ID</th><th>Email</th><th>Role</th><th>Verified Status</th></tr>"
     for u in all_users:
         status = "✅ Verified" if u.is_verified else "❌ Not Verified"
-        if u.role != 'student':
-            status = "N/A"
+        if u.role != 'student': status = "N/A"
         html += f"<tr><td>{u.id}</td><td>{u.email}</td><td>{u.role.capitalize()}</td><td>{status}</td></tr>"
-    html += "</table><br>"
     
-    # Audit Log Table
-    html += "<h3>Tamper-Evident Audit Log</h3>"
-    html += "<table border='1' style='border-collapse: collapse; width: 100%; text-align: left; font-size: 12px;'>"
-    html += "<tr style='background-color:#eee;'><th>ID</th><th>Actor</th><th>Action</th><th>Time</th><th>Hash Chain</th></tr>"
-    
-    logs = AuditLog.query.order_by(AuditLog.id.desc()).all()
-    for log in logs:
+    html += "</table><br><h3>Audit Log</h3><table border='1' style='border-collapse: collapse; width: 100%; font-size: 12px;'><tr style='background-color:#eee;'><th>ID</th><th>Actor</th><th>Action</th><th>Time</th><th>Hash Chain</th></tr>"
+    for log in AuditLog.query.order_by(AuditLog.id.desc()).all():
         html += f"<tr><td>{log.id}</td><td>{log.actor_email}</td><td>{log.action}</td><td>{log.timestamp.strftime('%Y-%m-%d %H:%M:%S')}</td><td style='color:green;'>{log.current_hash[:15]}...</td></tr>"
-    html += "</table>"
     
-    html += "<br><a href='/logout'>Logout</a>"
+    html += "</table><br><a href='/logout'>Logout</a>"
     return html
 
 @app.route("/verify/<token>")
 def verify_student(token):
     student = User.query.filter_by(share_token=token).first()
-    
-    if not student:
-        return "<h2>❌ Invalid or Expired Link</h2><p>This share link does not exist or has been revoked.</p>"
-    
-    if student.token_expiry < datetime.utcnow():
-        return "<h2>❌ Link Expired</h2><p>This share link has expired.</p>"
-
-    return f'''
-        <div style="text-align:center; margin-top:50px; font-family:Arial;">
-            <h1 style="color:green;">✅ Verified Student</h1>
-            <h2>{student.email}</h2>
-            <p style="font-size:20px;"><b>Status:</b> Stamp 2 (Verified by College)</p>
-            <p style="font-size:20px;"><b>Work Allowance:</b> {get_work_hours()}</p>
-            <p style="color:gray;"><small>This link expires at: {student.token_expiry.strftime('%Y-%m-%d %H:%M')}</small></p>
-        </div>
-    '''
+    if not student or student.token_expiry < datetime.utcnow():
+        return "<h2>❌ Invalid or Expired Link</h2>"
+    add_audit_log("PUBLIC_ACCESS", f"Viewed link for: {student.email}")
+    return f'<div style="text-align:center; margin-top:50px; font-family:Arial;"><h1 style="color:green;">✅ Verified Student</h1><h2>{student.email}</h2><p><b>Status:</b> Stamp 2</p><p><b>Work Allowance:</b> {get_work_hours()}</p></div>'
 
 @app.route("/register", methods=['GET', 'POST'])
 def register():
@@ -362,47 +313,55 @@ def register():
         password = request.form.get('password')
         role = request.form.get('role')
         user = User.query.filter_by(email=email).first()
-        if user:
-            return "Email already exists. <a href='/register'>Try again</a>"
+        if user: return "Email exists. <a href='/register'>Try again</a>"
         new_user = User(email=email, password_hash=generate_password_hash(password, method='scrypt'), role=role)
-        db.session.add(new_user)
-        db.session.commit()
+        db.session.add(new_user); db.session.commit()
+        add_audit_log(email, f"Registered: {role}")
         return "Registration successful! <a href='/login'>Login here</a>"
-    return '''
+    return render_template_string('''
         <h2>Register</h2>
         <form method="POST">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             Email: <input type="email" name="email" required><br><br>
             Password: <input type="password" name="password" required><br><br>
-            Role: <select name="role"><option value="student">Student</option><option value="verifier">Verifier (College)</option><option value="employer">Employer</option><option value="admin">Admin</option></select><br><br>
+            Role: <select name="role">
+                <option value="student">Student</option>
+                <option value="verifier">Verifier (College)</option>
+                <option value="employer">Employer</option>
+                <option value="admin">Admin</option>
+            </select><br><br>
             <button type="submit">Register</button>
         </form>
-    '''
+    ''')
 
 @app.route("/login", methods=['GET', 'POST'])
+@limiter.limit("5 per minute") 
 def login():
     if request.method == 'POST':
         email = request.form.get('email')
         password = request.form.get('password')
         user = User.query.filter_by(email=email).first()
-        
         if user and check_password_hash(user.password_hash, password):
-            if user.role == 'employer' and user.mfa_secret:
+            # MFA is now enforced for ALL roles if they have it set up
+            if user.mfa_secret:
                 session['pre_2fa_user_id'] = user.id
                 return redirect(url_for('verify_2fa'))
             
             login_user(user)
+            add_audit_log(email, "Logged in")
             return redirect(url_for('home'))
         else:
+            add_audit_log(email, "Failed login")
             return "Invalid credentials. <a href='/login'>Try again</a>"
-            
-    return '''
+    return render_template_string('''
         <h2>Login</h2>
         <form method="POST">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             Email: <input type="email" name="email" required><br><br>
             Password: <input type="password" name="password" required><br><br>
             <button type="submit">Login</button>
         </form>
-    '''
+    ''')
 
 @app.route("/logout")
 @login_required
@@ -414,5 +373,4 @@ with app.app_context():
     db.create_all()
 
 if __name__ == "__main__":
-    # SECURITY FIX: Debug set to False
     app.run(debug=False)
