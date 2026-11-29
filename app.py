@@ -116,6 +116,14 @@ def load_user(user_id):
 def not_found_error(error):
     return render_template_string('<div style="text-align:center; margin-top:50px;"><h1>404</h1><h2>Page Not Found</h2><a href="/">Return to Home</a></div>'), 404
 
+@app.errorhandler(403)
+def forbidden_error(error):
+    return render_template_string('<div style="text-align:center; margin-top:50px;"><h1>403</h1><h2>Access Denied</h2><p>You do not have permission to access this page.</p><a href="/">Return to Home</a></div>'), 403
+
+@app.errorhandler(400)
+def bad_request_error(error):
+    return render_template_string('<div style="text-align:center; margin-top:50px;"><h1>400</h1><h2>Bad Request</h2><p>The CSRF token is invalid or missing.</p><a href="/">Return to Home</a></div>'), 400
+
 @app.errorhandler(500)
 def internal_error(error):
     db.session.rollback()
@@ -427,6 +435,16 @@ def logout():
 
 with app.app_context():
     db.create_all()
+
+@app.after_request
+def add_security_headers(response):
+    # Prevents clickjacking attacks
+    response.headers['X-Frame-Options'] = 'SAMEORIGIN'
+    # Prevents MIME-sniffing
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+    # Basic Content Security Policy to block external scripts
+    response.headers['Content-Security-Policy'] = "default-src 'self'; style-src 'self' 'unsafe-inline';"
+    return response
 
 if __name__ == "__main__":
     app.run(debug=False)
