@@ -38,7 +38,6 @@ ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'pdf'}
 if not os.path.exists(UPLOAD_FOLDER):
     os.makedirs(UPLOAD_FOLDER)
 
-# CSRF token for forms and rate limiter to stop brute force
 csrf = CSRFProtect(app)
 limiter = Limiter(get_remote_address, app=app, default_limits=["200 per day", "50 per hour"])
 
@@ -54,6 +53,7 @@ class User(UserMixin, db.Model):
     password_hash = db.Column(db.String(150), nullable=False)
     role = db.Column(db.String(50), nullable=False, default='student')
     irp_filename = db.Column(db.String(200), nullable=True) 
+    irp_hash = db.Column(db.String(64), nullable=True) # NEW: Proof of IRP
     is_verified = db.Column(db.Boolean, default=False) 
     share_token = db.Column(db.String(100), unique=True, nullable=True)
     token_expiry = db.Column(db.DateTime, nullable=True)
@@ -68,17 +68,20 @@ class AuditLog(db.Model):
     previous_hash = db.Column(db.String(64), nullable=False)
     current_hash = db.Column(db.String(64), nullable=False)
 
-# Function to add a log and link it to the previous one
+class WorkHours(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    student_email = db.Column(db.String(150), nullable=False)
+    employer_email = db.Column(db.String(150), nullable=False)
+    hours = db.Column(db.Integer, nullable=False)
+    date_logged = db.Column(db.DateTime, default=datetime.utcnow)
+
 def add_audit_log(actor_email, action):
     last_log = AuditLog.query.order_by(AuditLog.id.desc()).first()
     previous_hash = last_log.current_hash if last_log else "GENESIS"
     timestamp = datetime.utcnow()
-    
-    # We use HMAC with the SECRET_KEY to make the hash tamper-proof
     data_to_hash = f"{actor_email}{action}{timestamp}{previous_hash}"
     secret_key = app.config['SECRET_KEY'].encode('utf-8')
     current_hash = hmac.new(secret_key, data_to_hash.encode('utf-8'), hashlib.sha256).hexdigest()
-    
     new_log = AuditLog(actor_email=actor_email, action=action, timestamp=timestamp, previous_hash=previous_hash, current_hash=current_hash)
     db.session.add(new_log)
     db.session.commit()
@@ -87,39 +90,26 @@ def verify_audit_chain():
     logs = AuditLog.query.order_by(AuditLog.id.asc()).all()
     previous_hash = "GENESIS"
     secret_key = app.config['SECRET_KEY'].encode('utf-8')
-    
     for log in logs:
         data_to_hash = f"{log.actor_email}{log.action}{log.timestamp}{previous_hash}"
         expected_hash = hmac.new(secret_key, data_to_hash.encode('utf-8'), hashlib.sha256).hexdigest()
-        
         if log.current_hash != expected_hash or log.previous_hash != previous_hash:
             return False, f"Tampering detected at Log ID {log.id}"
-            
         previous_hash = log.current_hash
-        
     return True, "Audit Chain is 100% Secure and Untampered."   
 
-# Calculate the hours based on the current month
 def get_work_hours():
     now = datetime.utcnow()
-    # Check if it's summer or Christmas holidays
-    if (now.month >= 6 and now.month <= 9) or \
-       (now.month == 12 and now.day >= 15) or \
-       (now.month == 1 and now.day <= 15):
+    if (now.month >= 6 and now.month <= 9) or (now.month == 12 and now.day >= 15) or (now.month == 1 and now.day <= 15):
         return "40 hours/week (Holiday Period)"
     return "20 hours/week (Term Time)"
 
-# Check the file header to make sure it is a real image or PDF
 def is_allowed_file_magic(file):
-    if not file or file.filename == '':
-        return False
+    if not file or file.filename == '': return False
     filename = secure_filename(file.filename)
-    if '.' not in filename:
-        return False
+    if '.' not in filename: return False
     ext = filename.rsplit('.', 1)[1].lower()
-    if ext not in ALLOWED_EXTENSIONS:
-        return False
-    
+    if ext not in ALLOWED_EXTENSIONS: return False
     header = file.read(4)
     file.seek(0) 
     if ext == 'pdf' and header == b'%PDF': return True
@@ -171,16 +161,22 @@ def student_dashboard():
     if request.method == 'POST':
         file = request.files.get('irp_file')
         if is_allowed_file_magic(file):
+            # NEW: Hash the file before saving for proof
+            file_bytes = file.read()
+            file_hash = hashlib.sha256(file_bytes).hexdigest()
+            file.seek(0)
+            
             filename = secure_filename(file.filename)
             unique_filename = f"user_{current_user.id}_{filename}"
             filepath = os.path.join(app.config['UPLOAD_FOLDER'], unique_filename)
             file.save(filepath)
             
             current_user.irp_filename = unique_filename
+            current_user.irp_hash = file_hash # Save the hash
             current_user.is_verified = False 
             db.session.commit()
             
-            add_audit_log(current_user.email, f"Uploaded IRP Document: {unique_filename}")
+            add_audit_log(current_user.email, f"Uploaded IRP Document. SHA-256: {file_hash[:10]}...")
             return f"File uploaded securely! <a href='/student'>Go back</a>"
         else:
             return "Invalid file type. Only real PDFs and Images allowed."
@@ -191,7 +187,6 @@ def student_dashboard():
     share_link_html = ""
     if current_user.is_verified:
         if current_user.share_token and current_user.token_expiry and current_user.token_expiry > datetime.utcnow():
-            # Green box (F-string is fine here because there is no Jinja {{ }})
             share_link_html = f'''
             <div style="border:1px solid green; padding:10px; margin-top:20px; background:#e8f5e9;">
                 <h3>Share with Employer</h3>
@@ -202,7 +197,6 @@ def student_dashboard():
             </div>
             '''
         else:
-            # Blue box (No f-string here, so {{ csrf_token() }} works perfectly)
             share_link_html = '''
             <div style="border:1px solid blue; padding:10px; margin-top:20px; background:#e3f2fd;">
                 <h3>Generate Share Link</h3>
@@ -215,12 +209,13 @@ def student_dashboard():
             </div>
             '''
 
-    # Return is OUTSIDE the if block now, so it always runs
     return render_template_string('''
         <h2>Student Dashboard</h2>
         <p>Welcome, {{ current_user.email }}</p>
         {{ mfa_status|safe }}
-        <p><b>Status:</b> {{ status }}</p><hr>
+        <p><b>Status:</b> {{ status }}</p>
+        {% if current_user.irp_hash %}<p><b>Document Hash Proof:</b> <code>{{ current_user.irp_hash[:20] }}...</code></p>{% endif %}
+        <hr>
         <h3>Upload IRP Document</h3>
         <form method="POST" enctype="multipart/form-data">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
@@ -239,17 +234,14 @@ def student_dashboard():
 @csrf.exempt
 def generate_link():
     if current_user.role != 'student': return "Access Denied", 403
-    
     employer_email = request.form.get('employer_email')
     employer = User.query.filter_by(email=employer_email, role='employer').first()
-    if not employer:
-        return "Error: No employer account exists with that email. <a href='/student'>Go back</a>"
+    if not employer: return "Error: No employer account exists with that email. <a href='/student'>Go back</a>"
     
     current_user.share_token = secrets.token_urlsafe(32)
     current_user.token_expiry = datetime.utcnow() + timedelta(days=31)
     current_user.link_employer_email = employer_email 
     db.session.commit()
-    
     add_audit_log(current_user.email, f"Generated link for employer: {employer_email}")
     return redirect(url_for('student_dashboard'))
 
@@ -268,11 +260,8 @@ def revoke_link():
 @login_required
 def delete_account():
     user_email = current_user.email
-    # Keep the log entries but change the email to "DELETED_USER" so the log chain doesn't break
     logs = AuditLog.query.filter_by(actor_email=user_email).all()
-    for log in logs: 
-        log.actor_email = "DELETED_USER"
-    
+    for log in logs: log.actor_email = "DELETED_USER"
     db.session.delete(current_user)
     db.session.commit()
     logout_user()
@@ -285,22 +274,47 @@ def verifier_dashboard():
     
     if request.method == 'POST':
         student = db.session.get(User, int(request.form.get('student_id')))
+        action = request.form.get('action') # NEW: Check if approve or reject
+        
         if student and student.irp_filename:
             filepath = os.path.join(app.config['UPLOAD_FOLDER'], student.irp_filename)
-            if os.path.exists(filepath): os.remove(filepath) # Delete the file from the server
+            if os.path.exists(filepath): os.remove(filepath) # Delete file in both cases
             
-            student.is_verified = True
+            if action == 'approve':
+                student.is_verified = True
+                add_audit_log(current_user.email, f"Verified student: {student.email}")
+                msg = "approved. File deleted."
+            else:
+                student.is_verified = False
+                add_audit_log(current_user.email, f"Rejected student: {student.email}")
+                msg = "rejected. File deleted."
+                
             student.irp_filename = None 
             db.session.commit()
-            add_audit_log(current_user.email, f"Verified student: {student.email}")
-            return f"Student {student.email} approved. File deleted. <a href='/verifier'>Go back</a>"
+            return f"Student {student.email} {msg} <a href='/verifier'>Go back</a>"
             
     pending = User.query.filter_by(role='student', is_verified=False).all()
     mfa_status = "<p style='color:green;'>✅ MFA enabled</p>" if current_user.mfa_secret else "<p style='color:red;'><a href='/setup_mfa'>Setup MFA (Required)</a></p>"
     html = "<h2>Verifier Dashboard</h2>" + mfa_status
     for s in pending:
         if s.irp_filename:
-            html += f'<div style="border:1px solid black; padding:10px; margin:10px;"><p>Student: <b>{s.email}</b></p><form method="POST"><input type="hidden" name="csrf_token" value="{{{{ csrf_token() }}}}"><input type="hidden" name="student_id" value="{s.id}"><button type="submit" style="background:green; color:white;">Approve & Delete File</button></form></div>'
+            html += f'''
+            <div style="border:1px solid black; padding:10px; margin:10px;">
+                <p>Student: <b>{s.email}</b></p>
+                <form method="POST" style="display:inline;">
+                    <input type="hidden" name="csrf_token" value="{{{{ csrf_token() }}}}">
+                    <input type="hidden" name="student_id" value="{s.id}">
+                    <input type="hidden" name="action" value="approve">
+                    <button type="submit" style="background:green; color:white;">Approve & Delete</button>
+                </form>
+                <form method="POST" style="display:inline; margin-left:10px;">
+                    <input type="hidden" name="csrf_token" value="{{{{ csrf_token() }}}}">
+                    <input type="hidden" name="student_id" value="{s.id}">
+                    <input type="hidden" name="action" value="reject">
+                    <button type="submit" style="background:red; color:white;">Reject & Delete</button>
+                </form>
+            </div>
+            '''
     html += "<br><a href='/logout'>Logout</a>"
     return render_template_string(html)
 
@@ -310,17 +324,46 @@ def employer_dashboard():
     if current_user.role != 'employer': return "Access Denied.", 403
     mfa_status = "<p style='color:green;'>✅ MFA enabled</p>" if current_user.mfa_secret else "<p style='color:red;'><a href='/setup_mfa'>Setup MFA</a></p>"
     
-    return f'''
+    # Calculate combined hours
+    total_hours = db.session.query(db.func.sum(WorkHours.hours)).filter_by(student_email="student@test.com").scalar() or 0
+    limit = 40 if "40 hours" in get_work_hours() else 20
+    remaining = limit - total_hours
+    warning = f"<p style='color:red; font-weight:bold;'>⚠️ Student has only {remaining} hours remaining this week!</p>" if remaining < 5 else ""
+
+    return render_template_string('''
         <h2>Employer Dashboard</h2>
-        <p>Welcome, {current_user.email}.</p>
-        {mfa_status}
-        <p>Please paste the share link provided by the student:</p>
+        <p>Welcome, {{ current_user.email }}.</p>
+        {{ mfa_status|safe }}
+        <hr>
+        <h3>View Student Link</h3>
         <form method="GET" action="/verify/redirect">
             <input type="text" name="link" placeholder="http://127.0.0.1:5000/verify/..." style="width: 300px;" required>
             <button type="submit">View Eligibility</button>
         </form>
+        
+        <hr>
+        <h3>Log Student Hours</h3>
+        <p>Total logged hours this week: {{ total_hours }} / {{ limit }}</p>
+        {{ warning|safe }}
+        <form method="POST" action="/log_hours">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <input type="number" name="hours" min="1" max="20" required>
+            <button type="submit">Log Hours</button>
+        </form>
         <br><a href="/logout">Logout</a>
-    '''
+    ''', mfa_status=mfa_status, total_hours=total_hours, limit=limit, warning=warning)
+
+# NEW: Log hours route
+@app.route("/log_hours", methods=['POST'])
+@login_required
+def log_hours():
+    if current_user.role != 'employer': return "Access Denied", 403
+    hours = int(request.form.get('hours'))
+    new_log = WorkHours(student_email="student@test.com", employer_email=current_user.email, hours=hours)
+    db.session.add(new_log)
+    db.session.commit()
+    add_audit_log(current_user.email, f"Logged {hours} hours for student")
+    return redirect(url_for('employer_dashboard'))
 
 @app.route("/verify/redirect")
 @login_required
@@ -377,7 +420,6 @@ def admin_dashboard():
     
     html += "</table><br><a href='/logout'>Logout</a>"
     
-    # Verify the chain and display the result
     is_valid, message = verify_audit_chain()
     if is_valid:
         html += f"<p style='color:green; font-weight:bold;'>✅ {message}</p>"
@@ -388,14 +430,10 @@ def admin_dashboard():
 @app.route("/verify/<token>")
 def verify_student(token):
     student = User.query.filter_by(share_token=token).first()
-    
     if not student or student.token_expiry < datetime.utcnow():
         return "<h2>❌ Invalid or Expired Link</h2>"
-    
-    # Security Check: Only the specific employer the link was shared with can view it
     if not current_user.is_authenticated or current_user.email != student.link_employer_email:
         return "<h2>❌ Access Denied</h2><p>This link was shared with a different employer. Please log in with the correct account.</p>"
-
     add_audit_log(current_user.email, f"Viewed link for student: {student.email}")
     return f'<div style="text-align:center; margin-top:50px; font-family:Arial;"><h1 style="color:green;">✅ Verified Student</h1><h2>{student.email}</h2><p><b>Status:</b> Stamp 2</p><p><b>Work Allowance:</b> {get_work_hours()}</p></div>'
 
@@ -435,11 +473,9 @@ def login():
         password = request.form.get('password')
         user = User.query.filter_by(email=email).first()
         if user and check_password_hash(user.password_hash, password):
-            # MFA is now enforced for ALL roles if they have it set up
             if user.mfa_secret:
                 session['pre_2fa_user_id'] = user.id
                 return redirect(url_for('verify_2fa'))
-            
             login_user(user)
             add_audit_log(email, "Logged in")
             return redirect(url_for('home'))
@@ -467,13 +503,9 @@ with app.app_context():
 
 @app.after_request
 def add_security_headers(response):
-    # Prevents clickjacking attacks
     response.headers['X-Frame-Options'] = 'SAMEORIGIN'
-    # Prevents MIME-sniffing
     response.headers['X-Content-Type-Options'] = 'nosniff'
-    # Allow base64 images for the MFA QR code
     response.headers['Content-Security-Policy'] = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline';"
-    # You must return the response!
     return response
 
 if __name__ == "__main__":
