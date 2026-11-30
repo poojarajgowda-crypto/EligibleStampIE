@@ -5,6 +5,7 @@ import qrcode
 import io
 import base64
 import hashlib
+import hmac
 from datetime import datetime, timedelta
 from flask import Flask, render_template_string, request, redirect, url_for, session
 from flask_sqlalchemy import SQLAlchemy
@@ -57,7 +58,7 @@ class User(UserMixin, db.Model):
     share_token = db.Column(db.String(100), unique=True, nullable=True)
     token_expiry = db.Column(db.DateTime, nullable=True)
     mfa_secret = db.Column(db.String(32), nullable=True)
-    link_employer_email = db.Column(db.String(150), nullable=True) # NEW: Links token to specific employer
+    link_employer_email = db.Column(db.String(150), nullable=True)
 
 class AuditLog(db.Model):
     id = db.Column(db.Integer, primary_key=True)
@@ -72,12 +73,31 @@ def add_audit_log(actor_email, action):
     last_log = AuditLog.query.order_by(AuditLog.id.desc()).first()
     previous_hash = last_log.current_hash if last_log else "GENESIS"
     timestamp = datetime.utcnow()
+    
+    # We use HMAC with the SECRET_KEY to make the hash tamper-proof
     data_to_hash = f"{actor_email}{action}{timestamp}{previous_hash}"
-    current_hash = hashlib.sha256(data_to_hash.encode()).hexdigest()
+    secret_key = app.config['SECRET_KEY'].encode('utf-8')
+    current_hash = hmac.new(secret_key, data_to_hash.encode('utf-8'), hashlib.sha256).hexdigest()
     
     new_log = AuditLog(actor_email=actor_email, action=action, timestamp=timestamp, previous_hash=previous_hash, current_hash=current_hash)
     db.session.add(new_log)
     db.session.commit()
+
+def verify_audit_chain():
+    logs = AuditLog.query.order_by(AuditLog.id.asc()).all()
+    previous_hash = "GENESIS"
+    secret_key = app.config['SECRET_KEY'].encode('utf-8')
+    
+    for log in logs:
+        data_to_hash = f"{log.actor_email}{log.action}{log.timestamp}{previous_hash}"
+        expected_hash = hmac.new(secret_key, data_to_hash.encode('utf-8'), hashlib.sha256).hexdigest()
+        
+        if log.current_hash != expected_hash or log.previous_hash != previous_hash:
+            return False, f"Tampering detected at Log ID {log.id}"
+            
+        previous_hash = log.current_hash
+        
+    return True, "Audit Chain is 100% Secure and Untampered."   
 
 # Calculate the hours based on the current month
 def get_work_hours():
@@ -171,6 +191,7 @@ def student_dashboard():
     share_link_html = ""
     if current_user.is_verified:
         if current_user.share_token and current_user.token_expiry and current_user.token_expiry > datetime.utcnow():
+            # Green box (F-string is fine here because there is no Jinja {{ }})
             share_link_html = f'''
             <div style="border:1px solid green; padding:10px; margin-top:20px; background:#e8f5e9;">
                 <h3>Share with Employer</h3>
@@ -181,6 +202,7 @@ def student_dashboard():
             </div>
             '''
         else:
+            # Blue box (No f-string here, so {{ csrf_token() }} works perfectly)
             share_link_html = '''
             <div style="border:1px solid blue; padding:10px; margin-top:20px; background:#e3f2fd;">
                 <h3>Generate Share Link</h3>
@@ -193,6 +215,7 @@ def student_dashboard():
             </div>
             '''
 
+    # Return is OUTSIDE the if block now, so it always runs
     return render_template_string('''
         <h2>Student Dashboard</h2>
         <p>Welcome, {{ current_user.email }}</p>
@@ -303,7 +326,6 @@ def employer_dashboard():
 @login_required
 def redirect_to_token():
     full_link = request.args.get('link', '')
-    # Get just the token part of the URL
     token = full_link.split('/')[-1]
     return redirect(url_for('verify_student', token=token))
 
@@ -354,6 +376,13 @@ def admin_dashboard():
         html += f"<tr><td>{log.id}</td><td>{log.actor_email}</td><td>{log.action}</td><td>{log.timestamp.strftime('%Y-%m-%d %H:%M:%S')}</td><td style='color:green;'>{log.current_hash[:15]}...</td></tr>"
     
     html += "</table><br><a href='/logout'>Logout</a>"
+    
+    # Verify the chain and display the result
+    is_valid, message = verify_audit_chain()
+    if is_valid:
+        html += f"<p style='color:green; font-weight:bold;'>✅ {message}</p>"
+    else:
+        html += f"<p style='color:red; font-weight:bold;'>❌ {message}</p>"
     return html
 
 @app.route("/verify/<token>")
@@ -442,8 +471,9 @@ def add_security_headers(response):
     response.headers['X-Frame-Options'] = 'SAMEORIGIN'
     # Prevents MIME-sniffing
     response.headers['X-Content-Type-Options'] = 'nosniff'
-    # Basic Content Security Policy to block external scripts
-    response.headers['Content-Security-Policy'] = "default-src 'self'; style-src 'self' 'unsafe-inline';"
+    # Allow base64 images for the MFA QR code
+    response.headers['Content-Security-Policy'] = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline';"
+    # You must return the response!
     return response
 
 if __name__ == "__main__":
