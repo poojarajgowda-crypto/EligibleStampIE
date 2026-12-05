@@ -20,7 +20,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 app = Flask(__name__)
-app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY', 'fallback-dev-key') 
+app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY') 
 app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///eligiblestamp.db'
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 
@@ -53,6 +53,7 @@ class User(UserMixin, db.Model):
     irp_filename = db.Column(db.String(200), nullable=True) 
     irp_hash = db.Column(db.String(64), nullable=True) 
     is_verified = db.Column(db.Boolean, default=False) 
+    rejection_reason = db.Column(db.String(255), nullable=True) # NEW: For Reject feature
     share_token = db.Column(db.String(100), unique=True, nullable=True)
     token_expiry = db.Column(db.DateTime, nullable=True)
     mfa_secret = db.Column(db.String(32), nullable=True)
@@ -228,7 +229,7 @@ def student_dashboard():
             current_user.irp_filename = unique_filename
             current_user.irp_hash = file_hash
             current_user.is_verified = False 
-            # We do NOT clear the share token anymore. The employer will just see "Not Verified" until re-approved.
+            current_user.rejection_reason = None
             db.session.commit()
             
             add_audit_log(current_user.email, f"Uploaded IRP. SHA-256: {file_hash[:10]}...")
@@ -236,7 +237,15 @@ def student_dashboard():
         else:
             return "Invalid file type. Only real PDFs and Images allowed."
 
-    status = "✅ Verified by College" if current_user.is_verified else ("⏳ Pending Verification" if current_user.irp_filename else "❌ No document uploaded")
+    if current_user.is_verified:
+        status = "✅ Verified by College"
+    elif current_user.rejection_reason:
+        status = f"❌ Rejected by College: {current_user.rejection_reason}"
+    elif current_user.irp_filename:
+        status = "⏳ Pending Verification"
+    else:
+        status = "❌ No document uploaded"
+        
     mfa_status = "<p style='color:green;'>✅ MFA enabled</p>" if current_user.mfa_secret else "<p style='color:red;'><a href='/setup_mfa'>Setup MFA (Required)</a></p>"
     
     return render_template_string('''
@@ -333,7 +342,6 @@ def delete_account():
     
     add_audit_log(user_email, f"Account deleted by user ({role})")
     
-    # If it's a student, delete their IRP file
     if current_user.irp_filename:
         filepath = os.path.join(app.config['UPLOAD_FOLDER'], current_user.irp_filename)
         if os.path.exists(filepath): os.remove(filepath)
@@ -378,10 +386,12 @@ def verifier_dashboard():
             
             if action == 'approve':
                 student.is_verified = True
+                student.rejection_reason = None 
                 add_audit_log(current_user.email, f"Verified student ID: {student.id}")
                 msg = "approved. File deleted."
             else:
                 student.is_verified = False
+                student.rejection_reason = "Document was unreadable or did not match your IRP number."
                 add_audit_log(current_user.email, f"Rejected student ID: {student.id}")
                 msg = "rejected. File deleted."
                 
@@ -427,26 +437,32 @@ def employer_dashboard():
     mfa_status = "<p style='color:green;'>✅ MFA enabled</p>" if current_user.mfa_secret else "<p style='color:red;'><a href='/setup_mfa'>Setup MFA</a></p>"
     
     active_students = User.query.filter_by(link_employer_email=current_user.email).all()
-    total_hours = 0
     limit = 40 if "40 hours" in get_work_hours() else 20
-    warning = ""
     
-    if active_students:
-        student_emails = [s.email for s in active_students]
-        # Calculate the start of the current week (Monday 00:00)
-        start_of_week = datetime.utcnow() - timedelta(days=datetime.utcnow().weekday())
-        start_of_week = start_of_week.replace(hour=0, minute=0, second=0, microsecond=0)
-
-        total_hours = db.session.query(db.func.sum(WorkHours.hours)).filter(
-            WorkHours.student_email.in_(student_emails),
-            WorkHours.date_logged >= start_of_week # ONLY COUNT THIS WEEK
+    start_of_week = datetime.utcnow() - timedelta(days=datetime.utcnow().weekday())
+    start_of_week = start_of_week.replace(hour=0, minute=0, second=0, microsecond=0)
+    
+    student_hours_data = []
+    for student in active_students:
+        hours = db.session.query(db.func.sum(WorkHours.hours)).filter(
+            WorkHours.student_email == student.email,
+            WorkHours.date_logged >= start_of_week
         ).scalar() or 0
         
-        remaining = limit - total_hours
+        remaining = limit - hours
+        warning = ""
         if remaining < 0:
-            warning = f"<p style='color:red; font-weight:bold;'>⚠️ Exceeds legal limit by {abs(remaining)} hours this week!</p>"
+            warning = f"<span style='color:red; font-weight:bold;'>⚠️ Exceeds limit by {abs(remaining)} hrs!</span>"
         elif remaining < 5:
-            warning = f"<p style='color:red; font-weight:bold;'>⚠️ Student has only {remaining} hours remaining this week!</p>"
+            warning = f"<span style='color:red;'>⚠️ Only {remaining} hrs left!</span>"
+        else:
+            warning = "<span style='color:green;'>✅ Within limit</span>"
+            
+        student_hours_data.append({
+            'email': student.email,
+            'hours': hours,
+            'warning': warning
+        })
 
     return render_template_string('''
         <h2>Employer Dashboard</h2>
@@ -460,21 +476,37 @@ def employer_dashboard():
         </form>
         <hr>
         <h3>Log Student Hours</h3>
-        <p>Total logged hours this week: {{ total_hours }} / {{ limit }}</p>
-        {{ warning|safe }}
         <form method="POST" action="/log_hours">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <input type="email" name="student_email" placeholder="Student's Email" required>
             <input type="number" name="hours" min="1" max="40" required>
             <button type="submit">Log Hours</button>
         </form>
-                <br><hr>
+        
+        <hr>
+        <h3>Current Weekly Hours (Limit: {{ limit }} hrs/week)</h3>
+        {% if student_hours_data %}
+            <table border='1' style='border-collapse: collapse; width: 100%; text-align: left;'>
+                <tr style='background-color:#eee;'><th>Student Email</th><th>Hours Logged</th><th>Status</th></tr>
+                {% for data in student_hours_data %}
+                <tr>
+                    <td>{{ data.email }}</td>
+                    <td>{{ data.hours }} / {{ limit }}</td>
+                    <td>{{ data.warning|safe }}</td>
+                </tr>
+                {% endfor %}
+            </table>
+        {% else %}
+            <p>No students have shared a link with you yet.</p>
+        {% endif %}
+
+        <br><hr>
         <form method="POST" action="/delete_account" style="display:inline;">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <button type="submit" style="color:red; background:none; border:none; cursor:pointer; text-decoration:underline;" onclick="return confirm('Are you sure? This cannot be undone.');">Delete My Account</button>
         </form>
         <br><br><a href="/logout">Logout</a>
-    ''', mfa_status=mfa_status, total_hours=total_hours, limit=limit, warning=warning)
+    ''', mfa_status=mfa_status, limit=limit, student_hours_data=student_hours_data)
 
 @app.route("/log_hours", methods=['POST'])
 @login_required
@@ -583,7 +615,6 @@ def admin_delete_user(user_id):
     if not user: return "User not found."
     if user.role == 'admin': return "Cannot delete another admin."
     
-    # Delete their files
     if user.irp_filename:
         filepath = os.path.join(app.config['UPLOAD_FOLDER'], user.irp_filename)
         if os.path.exists(filepath): os.remove(filepath)
